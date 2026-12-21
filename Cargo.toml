@@ -1,0 +1,11 @@
+[package]
+name = "bai"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+crossterm = "0.28"
+git2 = "0.19"
+portable-pty = "0.8"
+ratatui = "0.29"
+vt100 = "0.15"
