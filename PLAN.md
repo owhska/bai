@@ -70,6 +70,17 @@
 - [x] Aba `Git` com `status`, `stage/unstage`, `stage all`, `unstage all`, `discard`, `commit` e `log`.
 - [x] Atalhos `F1–F5` sem conflito com Kitty + *panic hook* de segurança.
 
+### Próxima Sprint — Design & Profundidade Visual
+- [ ] **Camadas de elevação (surface hierarchy):** usar pelo menos 4 níveis distintos de fundo no tema IntelliJ Dark em vez de tudo no mesmo tom:
+  - Canvas base mais fundo: `#16171A` (atrás dos cards e espaços entre painéis).
+  - Tool windows (sidebar / lista de arquivos / barra de status): `#232529`.
+  - Cards / painéis ativos e área de foco: `#2B2D30` com borda destacada `#3574F0`.
+  - Área de código / diff: `#1B1C20` (rebaixada, sensação de "inset").
+- [ ] **Espaçamento e respiro (padding/margins):** adicionar gap de 1 coluna/linha entre sidebar, panes e cards para criar separação física clara em vez de bordas coladas.
+- [ ] **Contraste entre foco e inativo:** pane/painel ativo com borda mais brilhante (`BorderType::Thick` ou azul `#3574F0` + título em destaque) e painéis inativos com borda sutil (`#323439`) e título esmaecido.
+- [ ] **Cabeçalhos e abas com destaque de elevação:** aba ativa estilo *pill* / faixa superior preenchida (`bg: #2E436E`, `fg: #DFE1E5`) em vez de apenas texto sublinhado.
+- [ ] **Sombras sutis / divisórias com profundidade:** barra lateral e cabeçalhos com borda inferior/direita mais escura (`#101113`) simulando sombra de painel.
+
 ### Próxima Sprint — Usabilidade & Diff Real por Hunk
 - [ ] **Scroll vertical** dentro do `Diff` (Split e Unified) e no buffer do `vt100` (histórico de saída do terminal).
 - [ ] **Redimensionamento por mouse** também em divisórias horizontais (entre panes empilhados).

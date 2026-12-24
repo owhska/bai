@@ -1012,8 +1012,9 @@ fn inside(r: Rect, col: u16, row: u16) -> bool {
 // ── UI Rendering ──────────────────────────────────────────────────────────────
 
 fn ui(f: &mut Frame, app: &mut App) {
+    // Deepest base canvas so gaps between panels show real depth
     f.render_widget(
-        Block::default().style(Style::default().bg(Color::Rgb(30, 31, 34))),
+        Block::default().style(Style::default().bg(Color::Rgb(22, 23, 26))),
         f.area(),
     );
     let root = Layout::default()
@@ -1024,6 +1025,7 @@ fn ui(f: &mut Frame, app: &mut App) {
     let body = if app.sidebar_open {
         Layout::default()
             .direction(Direction::Horizontal)
+            .spacing(1)
             .constraints([Constraint::Length(app.sidebar_width), Constraint::Min(0)])
             .split(root[0])
     } else {
@@ -1093,8 +1095,8 @@ fn render_sidebar(f: &mut Frame, area: Rect, app: &App) {
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .style(Style::default().bg(Color::Rgb(43, 45, 48)))
-            .border_style(Style::default().fg(Color::Rgb(57, 59, 64)))
+            .style(Style::default().bg(Color::Rgb(35, 37, 41)))
+            .border_style(Style::default().fg(Color::Rgb(50, 52, 57)))
             .title(Span::styled(
                 " Projects ",
                 Style::default()
@@ -1108,6 +1110,7 @@ fn render_sidebar(f: &mut Frame, area: Rect, app: &App) {
 fn render_main(f: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
+        .spacing(1)
         .constraints([Constraint::Length(3), Constraint::Min(0)])
         .split(area);
 
@@ -1128,8 +1131,8 @@ fn render_main(f: &mut Frame, area: Rect, app: &mut App) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .style(Style::default().bg(Color::Rgb(43, 45, 48)))
-                .border_style(Style::default().fg(Color::Rgb(57, 59, 64)))
+                .style(Style::default().bg(Color::Rgb(35, 37, 41)))
+                .border_style(Style::default().fg(Color::Rgb(50, 52, 57)))
                 .title(Span::styled(
                     format!(" {} │ Diff: {} ", app.sessions[app.active_session].name, mode_label),
                     Style::default().fg(Color::Rgb(188, 190, 196)),
@@ -1138,8 +1141,9 @@ fn render_main(f: &mut Frame, area: Rect, app: &mut App) {
         .select(selected)
         .highlight_style(
             Style::default()
-                .fg(Color::Rgb(53, 116, 240))
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                .fg(Color::Rgb(223, 225, 229))
+                .bg(Color::Rgb(46, 67, 110))
+                .add_modifier(Modifier::BOLD),
         );
     f.render_widget(tabs, chunks[0]);
 
@@ -1169,6 +1173,7 @@ fn render_chats(f: &mut Frame, area: Rect, app: &mut App) {
         };
         let split = Layout::default()
             .direction(primary_dir)
+            .spacing(1)
             .constraints([
                 Constraint::Percentage(pane_split_pct),
                 Constraint::Percentage(100 - pane_split_pct),
@@ -1183,6 +1188,7 @@ fn render_chats(f: &mut Frame, area: Rect, app: &mut App) {
             (0..rest).map(|_| Constraint::Ratio(1, rest as u32)).collect();
         let rest_areas = Layout::default()
             .direction(secondary_dir)
+            .spacing(1)
             .constraints(rest_constraints)
             .split(split[1]);
         out.extend(rest_areas.iter().copied());
@@ -1197,7 +1203,12 @@ fn render_chats(f: &mut Frame, area: Rect, app: &mut App) {
         let border_style = if is_active {
             Style::default().fg(Color::Rgb(53, 116, 240))
         } else {
-            Style::default().fg(Color::Rgb(57, 59, 64))
+            Style::default().fg(Color::Rgb(50, 52, 57))
+        };
+        let pane_bg = if is_active {
+            Color::Rgb(43, 45, 48)
+        } else {
+            Color::Rgb(30, 31, 34)
         };
         let title_style = if is_active {
             Style::default()
@@ -1209,6 +1220,7 @@ fn render_chats(f: &mut Frame, area: Rect, app: &mut App) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
+            .style(Style::default().bg(pane_bg))
             .border_style(border_style)
             .title(Span::styled(format!(" {} ", pane.title), title_style));
         let inner = block.inner(pane_area);
@@ -1288,6 +1300,7 @@ fn render_diff(f: &mut Frame, area: Rect, app: &mut App) {
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
+        .spacing(1)
         .constraints([Constraint::Length(28), Constraint::Min(0)])
         .split(area);
 
@@ -1296,8 +1309,8 @@ fn render_diff(f: &mut Frame, area: Rect, app: &mut App) {
     let list_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .style(Style::default().bg(Color::Rgb(43, 45, 48)))
-        .border_style(Style::default().fg(Color::Rgb(57, 59, 64)))
+        .style(Style::default().bg(Color::Rgb(35, 37, 41)))
+        .border_style(Style::default().fg(Color::Rgb(50, 52, 57)))
         .title(Span::styled(
             " Changed Files ",
             Style::default()
@@ -1759,7 +1772,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(help).style(
             Style::default()
                 .fg(Color::Rgb(188, 190, 196))
-                .bg(Color::Rgb(43, 45, 48)),
+                .bg(Color::Rgb(35, 37, 41)),
         ),
         area,
     );
