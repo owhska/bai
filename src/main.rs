@@ -1,6 +1,9 @@
 use std::{
     io::{self, Read, Write},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -84,6 +87,7 @@ impl Session {
 struct Pane {
     title: String,
     parser: Arc<Mutex<vt100::Parser>>,
+    exited: Arc<AtomicBool>,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     rows: u16,
@@ -123,6 +127,8 @@ impl Pane {
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 1000)));
         let parser_clone = Arc::clone(&parser);
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_clone = Arc::clone(&exited);
 
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -137,11 +143,13 @@ impl Pane {
                     Err(_) => break,
                 }
             }
+            exited_clone.store(true, Ordering::Relaxed);
         });
 
         Ok(Self {
             title,
             parser,
+            exited,
             writer,
             master: pair.master,
             rows,
@@ -224,8 +232,10 @@ enum DragTarget {
 struct LayoutCache {
     sidebar_area: Rect,
     tabs_area: Rect,
+    chats_area: Rect,
     pane_areas: Vec<Rect>,
     pane_split_x: u16,
+    pane_split_y: u16,
     diff_file_areas: Vec<Rect>,
     diff_stage_btn: Rect,
 }
@@ -242,6 +252,7 @@ struct App {
     diff_files: Vec<DiffFile>,
     active_file: usize,
     active_hunk: usize,
+    diff_scroll: u16,
     // Git tab state
     git_status: Vec<GitStatusEntry>,
     git_log: Vec<GitCommitEntry>,
@@ -275,9 +286,10 @@ impl App {
             sidebar_open: true,
             sidebar_width: 24,
             pane_split_pct: 50,
-            diff_mode: DiffMode::Split,
+            diff_mode: DiffMode::Unified,
             active_file: 0,
             active_hunk: 0,
+            diff_scroll: 0,
             diff_files: vec![],
             git_status: vec![],
             git_log: vec![],
@@ -422,9 +434,10 @@ impl App {
         diff_opts
             .include_untracked(true)
             .show_untracked_content(true)
-            .max_size(64 * 1024);
+            .context_lines(10_000)
+            .max_size(1024 * 1024);
         const MAX_DIFF_FILES: usize = 60;
-        const MAX_HUNK_LINES: usize = 400;
+        const MAX_HUNK_LINES: usize = 4_000;
         let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
         if let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut diff_opts)) {
             let files: std::cell::RefCell<Vec<DiffFile>> = std::cell::RefCell::new(Vec::new());
@@ -696,18 +709,53 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
+fn prune_exited(app: &mut App) {
+    let mut session_changed = false;
+    for s in &mut app.sessions {
+        let before = s.panes.len();
+        s.panes.retain(|p| !p.exited.load(Ordering::Relaxed));
+        if s.panes.len() != before && s.active_pane >= s.panes.len() {
+            s.active_pane = s.panes.len().saturating_sub(1);
+        }
+    }
+    let sessions_before = app.sessions.len();
+    app.sessions.retain(|s| !s.panes.is_empty());
+    if app.sessions.is_empty() {
+        app.should_quit = true;
+        return;
+    }
+    if app.sessions.len() != sessions_before {
+        session_changed = true;
+        if app.active_session >= app.sessions.len() {
+            app.active_session = app.sessions.len() - 1;
+        }
+    }
+    if session_changed {
+        app.refresh_git();
+    }
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> io::Result<()> {
     while !app.should_quit {
+        prune_exited(app);
+        if app.should_quit {
+            break;
+        }
         terminal.draw(|f| ui(f, app))?;
 
-        if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => handle_key(app, key),
-                Event::Mouse(mouse) => handle_mouse(app, mouse),
-                _ => {}
+        if event::poll(Duration::from_millis(16))? {
+            loop {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => handle_key(app, key),
+                    Event::Mouse(mouse) => handle_mouse(app, mouse),
+                    _ => {}
+                }
+                if !event::poll(Duration::from_millis(0))? {
+                    break;
+                }
             }
         }
     }
@@ -826,25 +874,23 @@ fn handle_key(app: &mut App, key: crossterm::event::KeyEvent) {
             KeyCode::Char('s') => app.sidebar_open = !app.sidebar_open,
             KeyCode::Char('v') => app.toggle_diff_mode(),
             KeyCode::Char('j') | KeyCode::Down => {
+                app.diff_scroll = app.diff_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                app.diff_scroll = app.diff_scroll.saturating_sub(1);
+            }
+            KeyCode::Char('n') => {
                 if app.active_file + 1 < app.diff_files.len() {
                     app.active_file += 1;
                     app.active_hunk = 0;
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                if app.active_file > 0 {
-                    app.active_file -= 1;
-                    app.active_hunk = 0;
-                }
-            }
-            KeyCode::Char('n') => {
-                if app.active_hunk + 1 < app.diff_files[app.active_file].hunks.len() {
-                    app.active_hunk += 1;
+                    app.diff_scroll = 0;
                 }
             }
             KeyCode::Char('p') => {
-                if app.active_hunk > 0 {
-                    app.active_hunk -= 1;
+                if app.active_file > 0 {
+                    app.active_file -= 1;
+                    app.active_hunk = 0;
+                    app.diff_scroll = 0;
                 }
             }
             KeyCode::Char('a') => app.set_current_hunk_status(HunkStatus::Accepted),
@@ -924,13 +970,18 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                 app.drag_target = DragTarget::Sidebar;
                 return;
             }
-            // Border drag: vertical pane split
-            if app.active_window == ActiveWindow::Chats
-                && app.current_session().panes.len() > 1
-                && col.abs_diff(app.layout.pane_split_x) <= 1
-            {
-                app.drag_target = DragTarget::PaneSplit;
-                return;
+            // Border drag: pane split (horizontal or vertical)
+            if app.active_window == ActiveWindow::Chats && app.current_session().panes.len() > 1 {
+                let dir = app.current_session().split_dir;
+                let on_split = if dir == Direction::Horizontal {
+                    col.abs_diff(app.layout.pane_split_x) <= 1
+                } else {
+                    row.abs_diff(app.layout.pane_split_y) <= 1
+                };
+                if on_split {
+                    app.drag_target = DragTarget::PaneSplit;
+                    return;
+                }
             }
             // Click sidebar session
             if app.sidebar_open && inside(app.layout.sidebar_area, col, row) {
@@ -941,15 +992,15 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                 }
                 return;
             }
-            // Click top tabs
+            // Click top tabs ("  1: Chats  │  2: Diff  │  3: Git  ")
             if inside(app.layout.tabs_area, col, row) {
                 let rel_x = col.saturating_sub(app.layout.tabs_area.x);
-                if rel_x < 12 {
+                if rel_x < 16 {
                     app.active_window = ActiveWindow::Chats;
-                } else if rel_x < 26 {
+                } else if rel_x < 30 {
                     app.active_window = ActiveWindow::Diff;
                     app.refresh_git();
-                } else if rel_x < 38 {
+                } else if rel_x < 44 {
                     app.active_window = ActiveWindow::Git;
                     app.refresh_git();
                 }
@@ -974,6 +1025,7 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                     if inside(*area, col, row) {
                         app.active_file = i;
                         app.active_hunk = 0;
+                        app.diff_scroll = 0;
                         return;
                     }
                 }
@@ -984,22 +1036,28 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                 app.sidebar_width = col.clamp(14, 48);
             }
             DragTarget::PaneSplit => {
-                if let Some(first) = app.layout.pane_areas.first() {
-                    let total_w = app
-                        .layout
-                        .pane_areas
-                        .iter()
-                        .map(|r| r.width)
-                        .sum::<u16>()
-                        .max(1);
-                    let rel = col.saturating_sub(first.x);
-                    app.pane_split_pct = ((rel as u32 * 100) / total_w as u32).clamp(20, 80) as u16;
+                let area = app.layout.chats_area;
+                let dir = app.current_session().split_dir;
+                if dir == Direction::Horizontal {
+                    let rel = col.saturating_sub(area.x);
+                    app.pane_split_pct =
+                        ((rel as u32 * 100) / area.width.max(1) as u32).clamp(20, 80) as u16;
+                } else {
+                    let rel = row.saturating_sub(area.y);
+                    app.pane_split_pct =
+                        ((rel as u32 * 100) / area.height.max(1) as u32).clamp(20, 80) as u16;
                 }
             }
             DragTarget::None => {}
         },
         MouseEventKind::Up(MouseButton::Left) => {
             app.drag_target = DragTarget::None;
+        }
+        MouseEventKind::ScrollDown if app.active_window == ActiveWindow::Diff => {
+            app.diff_scroll = app.diff_scroll.saturating_add(3);
+        }
+        MouseEventKind::ScrollUp if app.active_window == ActiveWindow::Diff => {
+            app.diff_scroll = app.diff_scroll.saturating_sub(3);
         }
         _ => {}
     }
@@ -1026,11 +1084,13 @@ fn ui(f: &mut Frame, app: &mut App) {
         Layout::default()
             .direction(Direction::Horizontal)
             .spacing(1)
+            .horizontal_margin(1)
             .constraints([Constraint::Length(app.sidebar_width), Constraint::Min(0)])
             .split(root[0])
     } else {
         Layout::default()
             .direction(Direction::Horizontal)
+            .horizontal_margin(1)
             .constraints([Constraint::Length(0), Constraint::Min(0)])
             .split(root[0])
     };
@@ -1116,7 +1176,7 @@ fn render_main(f: &mut Frame, area: Rect, app: &mut App) {
 
     app.layout.tabs_area = chunks[0];
 
-    let tab_titles = vec!["1:Chats", "2:Diff", "3:Git"];
+    let tab_titles = vec!["  1: Chats  ", "  2: Diff  ", "  3: Git  "];
     let selected = match app.active_window {
         ActiveWindow::Chats => 0,
         ActiveWindow::Diff => 1,
@@ -1155,6 +1215,7 @@ fn render_main(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn render_chats(f: &mut Frame, area: Rect, app: &mut App) {
+    app.layout.chats_area = area;
     app.layout.pane_areas.clear();
     let pane_split_pct = app.pane_split_pct;
     let session = &mut app.sessions[app.active_session];
@@ -1181,6 +1242,8 @@ fn render_chats(f: &mut Frame, area: Rect, app: &mut App) {
             .split(area);
         if primary_dir == Direction::Horizontal {
             app.layout.pane_split_x = split[0].right();
+        } else {
+            app.layout.pane_split_y = split[0].bottom();
         }
         let mut out = vec![split[0]];
         let rest = session.panes.len() - 1;
@@ -1292,6 +1355,9 @@ fn render_diff(f: &mut Frame, area: Rect, app: &mut App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .style(Style::default().bg(Color::Rgb(24, 25, 28)))
+                .border_style(Style::default().fg(Color::Rgb(50, 52, 57)))
                 .title(" Diff (git2 real) "),
         );
         f.render_widget(msg, area);
@@ -1429,8 +1495,8 @@ fn render_diff(f: &mut Frame, area: Rect, app: &mut App) {
     );
 
     match app.diff_mode {
-        DiffMode::Split => render_diff_split(f, card_chunks[1], hunk),
-        DiffMode::Unified => render_diff_unified(f, card_chunks[1], hunk),
+        DiffMode::Split => render_diff_split(f, card_chunks[1], hunk, app.diff_scroll),
+        DiffMode::Unified => render_diff_unified(f, card_chunks[1], hunk, app.diff_scroll),
     }
 }
 
@@ -1443,7 +1509,7 @@ fn pad_to_width(s: &str, width: usize) -> String {
     }
 }
 
-fn render_diff_split(f: &mut Frame, area: Rect, hunk: &DiffHunk) {
+fn render_diff_split(f: &mut Frame, area: Rect, hunk: &DiffHunk, scroll: u16) {
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1552,69 +1618,216 @@ fn render_diff_split(f: &mut Frame, area: Rect, hunk: &DiffHunk) {
         }
     }
 
-    f.render_widget(Paragraph::new(left), halves[0]);
-    f.render_widget(Paragraph::new(mid), halves[1]);
-    f.render_widget(Paragraph::new(right), halves[2]);
+    f.render_widget(Paragraph::new(left).scroll((scroll, 0)), halves[0]);
+    f.render_widget(Paragraph::new(mid).scroll((scroll, 0)), halves[1]);
+    f.render_widget(Paragraph::new(right).scroll((scroll, 0)), halves[2]);
 }
 
-fn render_diff_unified(f: &mut Frame, area: Rect, hunk: &DiffHunk) {
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "let"
+            | "mut"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "match"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "use"
+            | "mod"
+            | "const"
+            | "type"
+            | "where"
+            | "async"
+            | "await"
+            | "self"
+            | "Self"
+            | "true"
+            | "false"
+            | "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "function"
+            | "var"
+            | "class"
+            | "def"
+            | "import"
+            | "from"
+            | "export"
+            | "default"
+            | "new"
+            | "in"
+            | "as"
+            | "ref"
+            | "move"
+            | "static"
+            | "unsafe"
+            | "trait"
+            | "dyn"
+    )
+}
+
+fn highlight_code_spans(text: &str, base_fg: Color, bg: Color) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with('#') {
+        spans.push(Span::styled(
+            text.to_string(),
+            Style::default()
+                .fg(Color::Rgb(118, 128, 140))
+                .bg(bg)
+                .add_modifier(Modifier::ITALIC),
+        ));
+        return spans;
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        // Inline // comment
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            let rest: String = chars[i..].iter().collect();
+            spans.push(Span::styled(
+                rest,
+                Style::default()
+                    .fg(Color::Rgb(118, 128, 140))
+                    .bg(bg)
+                    .add_modifier(Modifier::ITALIC),
+            ));
+            break;
+        }
+        // String literal
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let s: String = chars[start..i].iter().collect();
+            spans.push(Span::styled(
+                s,
+                Style::default().fg(Color::Rgb(138, 206, 134)).bg(bg),
+            ));
+            continue;
+        }
+        // Identifier / keyword
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let fg = if is_keyword(&word) {
+                Color::Rgb(207, 142, 109) // warm keyword orange (IntelliJ / GitLab)
+            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                Color::Rgb(190, 150, 235) // type purple (GitLab)
+            } else if i < chars.len() && chars[i] == '(' {
+                Color::Rgb(110, 178, 240) // function blue
+            } else {
+                base_fg
+            };
+            spans.push(Span::styled(word, Style::default().fg(fg).bg(bg)));
+            continue;
+        }
+        // Number
+        if ch.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_') {
+                i += 1;
+            }
+            let num: String = chars[start..i].iter().collect();
+            spans.push(Span::styled(
+                num,
+                Style::default().fg(Color::Rgb(104, 198, 198)).bg(bg),
+            ));
+            continue;
+        }
+        // Punctuation / whitespace
+        let mut s = String::new();
+        s.push(ch);
+        i += 1;
+        spans.push(Span::styled(s, Style::default().fg(base_fg).bg(bg)));
+    }
+    spans
+}
+
+fn render_diff_unified(f: &mut Frame, area: Rect, hunk: &DiffHunk, scroll: u16) {
+    let total = hunk.lines.len();
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let max_scroll = total.saturating_sub(inner_h.max(1));
+    let start = (scroll as usize).min(max_scroll);
+    let end = (start + inner_h).min(total);
+
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .style(Style::default().bg(Color::Rgb(24, 25, 28)))
-        .border_style(Style::default().fg(Color::Rgb(57, 59, 64)))
+        .border_style(Style::default().fg(Color::Rgb(70, 62, 92)))
         .title(Span::styled(
-            " Unified View [v] ",
-            Style::default().fg(Color::Rgb(188, 190, 196)),
+            format!(" Unified View [v] · {}-{}/{} ", start + 1, end, total),
+            Style::default().fg(Color::Rgb(190, 150, 235)),
         ));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
 
     let w = inner.width as usize;
-    let header_style = Style::default()
-        .fg(Color::Rgb(104, 151, 187))
-        .bg(Color::Rgb(37, 50, 77))
-        .add_modifier(Modifier::BOLD);
-    let mut lines = vec![Line::from(Span::styled(
-        pad_to_width(&format!(" {}", hunk.header), w),
-        header_style,
-    ))];
+    let mut lines = Vec::with_capacity(inner_h);
 
-    for dl in &hunk.lines {
-        let old = dl
-            .old_no
-            .map(|n| format!("{n:>4}"))
-            .unwrap_or_else(|| "    ".into());
-        let new = dl
-            .new_no
-            .map(|n| format!("{n:>4}"))
-            .unwrap_or_else(|| "    ".into());
-        let (fg, bg, sign_fg) = match dl.kind {
+    for dl in hunk.lines.iter().skip(start).take(inner_h) {
+        let line_no = if dl.kind == '-' {
+            dl.old_no
+        } else {
+            dl.new_no.or(dl.old_no)
+        }
+        .map(|n| format!("{n:>4}"))
+        .unwrap_or_else(|| "    ".into());
+        let (fg, bg, gutter_bg, sign_fg) = match dl.kind {
             '-' => (
-                Color::Rgb(255, 198, 204),
-                Color::Rgb(58, 22, 28),
-                Color::Rgb(247, 118, 142),
+                Color::Rgb(255, 204, 208),
+                Color::Rgb(68, 34, 38),
+                Color::Rgb(54, 26, 30),
+                Color::Rgb(236, 89, 102),
             ),
             '+' => (
-                Color::Rgb(186, 242, 206),
-                Color::Rgb(20, 48, 32),
-                Color::Rgb(158, 206, 106),
+                Color::Rgb(200, 240, 212),
+                Color::Rgb(30, 62, 46),
+                Color::Rgb(24, 48, 36),
+                Color::Rgb(82, 184, 122),
             ),
             _ => (
-                Color::Rgb(192, 202, 245),
-                Color::Reset,
-                Color::Rgb(92, 103, 128),
+                Color::Rgb(198, 202, 210),
+                Color::Rgb(24, 25, 28),
+                Color::Rgb(32, 33, 38),
+                Color::Rgb(115, 118, 130),
             ),
         };
-        let gutter = format!("{old} {new} │ ");
-        let body = pad_to_width(
+        let gutter = format!(" {line_no} │ ");
+        let body_text = pad_to_width(
             &format!("{} {}", dl.kind, dl.text),
             w.saturating_sub(gutter.chars().count()),
         );
-        lines.push(Line::from(vec![
-            Span::styled(gutter, Style::default().fg(sign_fg).bg(bg)),
-            Span::styled(body, Style::default().fg(fg).bg(bg)),
-        ]));
+        let mut row_spans = vec![Span::styled(gutter, Style::default().fg(sign_fg).bg(gutter_bg))];
+        row_spans.extend(highlight_code_spans(&body_text, fg, bg));
+        lines.push(Line::from(row_spans));
     }
 
     f.render_widget(Paragraph::new(lines), inner);
@@ -1660,6 +1873,9 @@ fn render_git(f: &mut Frame, area: Rect, app: &App) {
         List::new(status_items).block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .style(Style::default().bg(Color::Rgb(35, 37, 41)))
+                .border_style(Style::default().fg(Color::Rgb(50, 52, 57)))
                 .title(format!(
                     " Status ({}) [Space:stage/unstage | a:all | u:unstage | x:discard] ",
                     if app.git_branch.is_empty() {
@@ -1685,7 +1901,14 @@ fn render_git(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::Cyan),
         )),
     ])
-    .block(Block::default().borders(Borders::ALL).title(commit_title))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .style(Style::default().bg(Color::Rgb(35, 37, 41)))
+            .border_style(Style::default().fg(Color::Rgb(50, 52, 57)))
+            .title(commit_title),
+    )
     .wrap(Wrap { trim: true });
     f.render_widget(commit_box, left_rows[1]);
 
@@ -1708,7 +1931,14 @@ fn render_git(f: &mut Frame, area: Rect, app: &App) {
     };
 
     f.render_widget(
-        List::new(log_items).block(Block::default().borders(Borders::ALL).title(" Log ")),
+        List::new(log_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .style(Style::default().bg(Color::Rgb(35, 37, 41)))
+                .border_style(Style::default().fg(Color::Rgb(50, 52, 57)))
+                .title(" Log "),
+        ),
         cols[1],
     );
 }
@@ -1739,6 +1969,23 @@ fn resolve_dir(raw: &str, fallback: &str) -> String {
     }
 }
 
+fn keycap_spans(pairs: &[(&str, &str)]) -> Line<'static> {
+    let key_style = Style::default()
+        .fg(Color::Rgb(223, 225, 229))
+        .bg(Color::Rgb(57, 59, 64))
+        .add_modifier(Modifier::BOLD);
+    let label_style = Style::default()
+        .fg(Color::Rgb(157, 160, 168))
+        .bg(Color::Rgb(35, 37, 41));
+    let sep_style = Style::default().bg(Color::Rgb(35, 37, 41));
+    let mut spans = vec![Span::styled(" ", sep_style)];
+    for (k, v) in pairs {
+        spans.push(Span::styled(format!(" {k} "), key_style));
+        spans.push(Span::styled(format!(" {v}  "), label_style));
+    }
+    Line::from(spans)
+}
+
 fn render_footer(f: &mut Frame, area: Rect, app: &App) {
     if let Some((mode, buf)) = &app.session_prompt {
         let label = match mode {
@@ -1757,23 +2004,40 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let help = match app.active_window {
-        ActiveWindow::Chats => {
-            " F1/F2/F3: Abas │ F4: Sidebar │ Alt+\\: Split Vert │ Alt+-: Split Horiz │ Alt+n: Novo │ Alt+x: Fechar │ Alt+c: Sessão"
-        }
-        ActiveWindow::Diff => {
-            " F1/F2/F3: Abas │ [Space] Stage/Unstage │ [v] Split/Unified │ [j/k] Arquivos │ [n/p] Hunks │ [a] Accept │ [x] Reject │ [r/F5] Refresh"
-        }
-        ActiveWindow::Git => {
-            " F1/F2/F3: Abas │ [j/k] Nav │ [Space] Stage/Unstage │ [a] All │ [u] Unstage │ [x] Discard │ [c] Commit │ [r/F5] Refresh"
-        }
+    let line = match app.active_window {
+        ActiveWindow::Chats => keycap_spans(&[
+            ("F1-F3", "Abas"),
+            ("F4", "Sidebar"),
+            ("Alt+\\", "Split V"),
+            ("Alt+-", "Split H"),
+            ("Alt+n", "Novo"),
+            ("Alt+x", "Fechar"),
+            ("Alt+c", "Sessão"),
+            ("Alt+q", "Sair"),
+        ]),
+        ActiveWindow::Diff => keycap_spans(&[
+            ("F1-F3", "Abas"),
+            ("Space", "Stage/Unstage"),
+            ("v", "Split/Unified"),
+            ("j/k", "Scroll"),
+            ("n/p", "Arquivos"),
+            ("a", "Accept"),
+            ("x", "Reject"),
+            ("r", "Refresh"),
+        ]),
+        ActiveWindow::Git => keycap_spans(&[
+            ("F1-F3", "Abas"),
+            ("j/k", "Nav"),
+            ("Space", "Stage"),
+            ("a", "All"),
+            ("u", "Unstage"),
+            ("x", "Discard"),
+            ("c", "Commit"),
+            ("r", "Refresh"),
+        ]),
     };
     f.render_widget(
-        Paragraph::new(help).style(
-            Style::default()
-                .fg(Color::Rgb(188, 190, 196))
-                .bg(Color::Rgb(35, 37, 41)),
-        ),
+        Paragraph::new(line).style(Style::default().bg(Color::Rgb(35, 37, 41))),
         area,
     );
 }
